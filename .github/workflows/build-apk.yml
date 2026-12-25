@@ -21,10 +21,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Auto-Extract MAHA_iOS_Latest.zip if present
+      - name: Auto-Extract MAHA_iOS_Latest.zip if uploaded
         run: |
-          if [ -f "MAHA_iOS_Latest.zip" ]; then
-            echo "Found MAHA_iOS_Latest.zip — extracting latest source..."
+          CHANGED=$(git diff-tree --no-commit-id --name-only -r HEAD || true)
+          if [ -f "MAHA_iOS_Latest.zip" ] && { echo "$CHANGED" | grep -q "MAHA_iOS_Latest.zip" || [ ! -f "app/build.gradle.kts" ]; }; then
+            echo "Detected updated MAHA_iOS_Latest.zip — extracting latest source files..."
             unzip -o MAHA_iOS_Latest.zip -d .
           fi
 
@@ -32,9 +33,10 @@ jobs:
         id: appver
         run: |
           MAJOR=$(grep -oE 'versionName = "[0-9]+\.[0-9]+' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
-          MAJOR=${MAJOR:-25.0}
+          MAJOR=${MAJOR:-56.3}
           echo "version_name=${MAJOR}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
           echo "version_code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "Building MAHA iOS v${MAJOR}.${{ github.run_number }} (code ${{ github.run_number }})"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -50,10 +52,7 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses || true
 
-      - name: Build Debug, Signed Release APK & Play Store AAB
-        run: gradle assembleDebug assembleRelease bundleRelease --stacktrace
-
-      - name: Prepare Permanent Release Keystore
+      - name: Prepare Release Keystore (GitHub Secrets or Project Keystore)
         id: keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -61,35 +60,49 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          mkdir -p signing
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+            echo "$KEYSTORE_BASE64" | base64 -d > signing/mahaios-release.jks
             echo "store_pass=$KEYSTORE_PASSWORD" >> "$GITHUB_OUTPUT"
             echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
             echo "key_pass=$KEY_PASSWORD" >> "$GITHUB_OUTPUT"
+            echo "Using keystore from GitHub Secrets (alias: $KEY_ALIAS)"
+          elif [ -f "signing/mahaios-release.jks" ]; then
+            echo "store_pass=MahaIos2026" >> "$GITHUB_OUTPUT"
+            echo "key_alias=mahaios" >> "$GITHUB_OUTPUT"
+            echo "key_pass=MahaIos2026" >> "$GITHUB_OUTPUT"
+            echo "Using bundled signing/mahaios-release.jks"
           else
-            cp signing/mahaios-release.jks release.jks
+            keytool -genkeypair -v -keystore signing/mahaios-release.jks -alias mahaios \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass MahaIos2026 -keypass MahaIos2026 \
+              -dname "CN=MAHA iOS, OU=Mobile, O=MAHA, L=Lucknow, ST=UP, C=IN"
             echo "store_pass=MahaIos2026" >> "$GITHUB_OUTPUT"
             echo "key_alias=mahaios" >> "$GITHUB_OUTPUT"
             echo "key_pass=MahaIos2026" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Align & Sign Release APK + Play Store AAB
+      - name: Build Signed Release APK, Play Store AAB & Debug APK
+        env:
+          KEYSTORE_PASSWORD: ${{ steps.keystore.outputs.store_pass }}
+          KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          KEY_PASSWORD: ${{ steps.keystore.outputs.key_pass }}
+        run: gradle assembleDebug assembleRelease bundleRelease --stacktrace
+
+      - name: Verify Signed APK & Play Store AAB
         run: |
           BUILD_TOOLS=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)
           RELEASE_APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          mkdir -p signed_apk
-          "${BUILD_TOOLS}/zipalign" -f -v -p 4 "$RELEASE_APK" signed_apk/maha-ios-aligned.apk
-          "${BUILD_TOOLS}/apksigner" sign \
-            --ks release.jks \
-            --ks-key-alias "${{ steps.keystore.outputs.key_alias }}" \
-            --ks-pass "pass:${{ steps.keystore.outputs.store_pass }}" \
-            --key-pass "pass:${{ steps.keystore.outputs.key_pass }}" \
-            --out signed_apk/MAHA-iOS-Release-Signed.apk \
-            signed_apk/maha-ios-aligned.apk
-          "${BUILD_TOOLS}/apksigner" verify signed_apk/MAHA-iOS-Release-Signed.apk
-          cp app/build/outputs/apk/debug/*.apk signed_apk/MAHA-iOS-Debug.apk
           RELEASE_AAB=$(ls app/build/outputs/bundle/release/*.aab | head -n 1)
+          mkdir -p signed_apk
+
+          cp "$RELEASE_APK" signed_apk/MAHA-iOS-Release-Signed.apk
+          "${BUILD_TOOLS}/apksigner" verify --verbose signed_apk/MAHA-iOS-Release-Signed.apk
+
           cp "$RELEASE_AAB" signed_apk/MAHA-iOS-PlayStore-Signed.aab
+          jarsigner -verify -verbose -certs signed_apk/MAHA-iOS-PlayStore-Signed.aab
+
+          cp app/build/outputs/apk/debug/*.apk signed_apk/MAHA-iOS-Debug.apk
 
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -97,18 +110,24 @@ jobs:
           name: MAHA-iOS-Signed-Release-APK
           path: signed_apk/MAHA-iOS-Release-Signed.apk
 
-      - name: Upload Play Store AAB Artifact
+      - name: Upload Play Store Signed AAB Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MAHA-iOS-PlayStore-Signed-AAB
           path: signed_apk/MAHA-iOS-PlayStore-Signed.aab
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAHA-iOS-Debug-APK
+          path: signed_apk/MAHA-iOS-Debug.apk
 
       - name: Publish Direct Download GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.appver.outputs.version_name }}
           name: MAHA iOS v${{ steps.appver.outputs.version_name }}
-          body: "Signed APK & Play Store AAB for MAHA iOS v${{ steps.appver.outputs.version_name }}."
+          body: "Signed Release APK & Google Play Store AAB for MAHA iOS v${{ steps.appver.outputs.version_name }}."
           files: |
             signed_apk/MAHA-iOS-Release-Signed.apk
             signed_apk/MAHA-iOS-PlayStore-Signed.aab
